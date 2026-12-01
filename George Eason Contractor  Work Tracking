@@ -140,3 +140,941 @@ GROUP BY
 ORDER BY
   Date,
   Vendor_Name;
+
+==============================================================================================================================================
+==============================================================================================================================================
+COUPA INVOICE SQL
+===================
+WITH CUST_NEED AS (
+    SELECT
+        * EXCEPT (
+            CUSTOMER_NAME,
+            CUSTOMER_PHONE
+        ),
+
+        REGEXP_REPLACE(
+            TRIM(CAST(ORDER_CODE AS STRING)),
+            r'^0+',
+            ''
+        ) AS NORMALIZED_ORDER_CODE,
+
+        TRIM(CAST(VENDOR_CODE AS STRING))
+            AS NORMALIZED_VENDOR_CODE
+
+    FROM
+        `cnp-electric-planning-schedule.71_pole_program.V_POLE_COMPLETE_NEED_DATE`
+
+    WHERE
+        ORDER_TYPE_CODE IN ('HDC1', 'HDC2', 'HDC3')
+        AND FLAG_CLOSED IS FALSE
+        AND FLAG_FIELD_COMPLETE IS TRUE
+        AND DASHBOARD_GROUP_TEXT IN (
+            'OVH Discretionary',
+            'OVH Non Discretionary'
+        )
+),
+
+INVOICE AS (
+    SELECT DISTINCT
+        INVOICE_HEADER_ID,
+
+        REGEXP_REPLACE(
+            TRIM(
+                SPLIT(
+                    INVOICE_HEADER_CUSTOM_FIELD_2,
+                    '|'
+                )[SAFE_OFFSET(0)]
+            ),
+            r'^0+',
+            ''
+        ) AS NORMALIZED_INVOICE_ORDER_CODE,
+
+        INVOICE_HEADER_CUSTOM_FIELD_2
+            AS INVOICE_WORK_ORDER_INFO,
+
+        INVOICE_NUMBER,
+        STATUS AS INVOICE_STATUS,
+        DATE(INVOICE_DATE) AS INVOICE_DATE,
+        DATE(PAYMENT_DATE) AS INVOICE_PAYMENT_DATE,
+
+        TOTAL_WITH_TAXES_AMOUNT
+            AS INVOICE_TOTAL_WITH_TAX_AMOUNT,
+
+        NULLIF(
+            TRIM(
+                SPLIT(
+                    SUPPLIER_NAME,
+                    ' | '
+                )[SAFE_OFFSET(0)]
+            ),
+            ''
+        ) AS VENDOR_NAME,
+
+        NULLIF(
+            TRIM(
+                SPLIT(
+                    SUPPLIER_NAME,
+                    ' | '
+                )[SAFE_OFFSET(1)]
+            ),
+            ''
+        ) AS VENDOR_ID,
+
+        INVOICE_CREATED_BY_NAME,
+        INVOICE_UPDATED_BY_NAME,
+        PAID_ON_TIME,
+        PAYMENT_CODE
+
+    FROM
+        `cnp-datafoundation-prod.TECHOPS_COUPA_VIEWS.V_INVOICES_VIEW`
+
+    WHERE
+        LOWER(STATUS) <> 'voided'
+),
+
+INVOICE_HISTORY AS (
+    SELECT
+        INVOICE_HEADER_ID,
+        LOWER(TRIM(TO_VALUE)) AS CHANGE_TO_VALUE,
+
+        HISTORY_CREATED_BY_NAME
+            AS CHANGE_CREATED_BY_NAME,
+
+        CREATED_AT AS CHANGE_CREATED_AT,
+
+        HISTORY_UPDATED_BY_NAME
+            AS CHANGE_UPDATED_BY_NAME,
+
+        UPDATED_AT AS CHANGE_UPDATED_AT
+
+    FROM
+        `cnp-datafoundation-prod.TECHOPS_COUPA_VIEWS.V_INVOICE_HISTORY_VIEW`
+
+    WHERE
+        LOWER(FIELD_NAME) = 'status'
+),
+
+INVOICE_DETAIL AS (
+    SELECT
+        I.INVOICE_HEADER_ID,
+        I.NORMALIZED_INVOICE_ORDER_CODE,
+        I.INVOICE_WORK_ORDER_INFO,
+        I.INVOICE_NUMBER,
+        I.INVOICE_STATUS,
+        I.INVOICE_DATE,
+        I.INVOICE_PAYMENT_DATE,
+        I.INVOICE_TOTAL_WITH_TAX_AMOUNT,
+        I.VENDOR_NAME,
+        I.VENDOR_ID,
+
+        TRIM(CAST(I.VENDOR_ID AS STRING))
+            AS NORMALIZED_INVOICE_VENDOR_ID,
+
+        I.INVOICE_CREATED_BY_NAME,
+        I.INVOICE_UPDATED_BY_NAME,
+        I.PAID_ON_TIME,
+        I.PAYMENT_CODE,
+
+        COALESCE(
+            IH.CHANGE_TO_VALUE,
+            LOWER(TRIM(I.INVOICE_STATUS))
+        ) AS LATEST_INVOICE_STATUS,
+
+        IH.CHANGE_CREATED_BY_NAME,
+        IH.CHANGE_CREATED_AT,
+        IH.CHANGE_UPDATED_BY_NAME,
+        IH.CHANGE_UPDATED_AT
+
+    FROM
+        INVOICE I
+
+    LEFT JOIN
+        INVOICE_HISTORY IH
+        ON I.INVOICE_HEADER_ID = IH.INVOICE_HEADER_ID
+
+    QUALIFY
+        ROW_NUMBER() OVER (
+            PARTITION BY
+                I.NORMALIZED_INVOICE_ORDER_CODE,
+                I.INVOICE_NUMBER
+            ORDER BY
+                IH.CHANGE_UPDATED_AT DESC NULLS LAST,
+                IH.CHANGE_CREATED_AT DESC NULLS LAST,
+                I.INVOICE_DATE DESC NULLS LAST,
+                I.INVOICE_HEADER_ID DESC
+        ) = 1
+),
+
+CUST_NEED_KEYS AS (
+    SELECT DISTINCT
+        NORMALIZED_ORDER_CODE,
+        NORMALIZED_VENDOR_CODE
+
+    FROM
+        CUST_NEED
+),
+
+INVOICE_SUMMARY AS (
+    SELECT
+        CNK.NORMALIZED_ORDER_CODE,
+        CNK.NORMALIZED_VENDOR_CODE,
+
+        /* Latest matched-vendor invoice */
+        ARRAY_AGG(
+            IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE,
+                STRUCT(
+                    ID.INVOICE_HEADER_ID AS INVOICE_HEADER_ID,
+                    ID.INVOICE_NUMBER AS INVOICE_NUMBER
+                ),
+                NULL
+            )
+            IGNORE NULLS
+            ORDER BY
+                ID.CHANGE_UPDATED_AT DESC NULLS LAST,
+                ID.CHANGE_CREATED_AT DESC NULLS LAST,
+                ID.INVOICE_DATE DESC NULLS LAST,
+                ID.INVOICE_HEADER_ID DESC
+            LIMIT 1
+        )[SAFE_OFFSET(0)] AS LATEST_MATCHED_INVOICE,
+
+        /* All work-order invoices */
+        COUNT(
+            DISTINCT ID.INVOICE_HEADER_ID
+        ) AS TOTAL_WORK_ORDER_INVOICE_COUNT,
+
+        SUM(
+            COALESCE(
+                ID.INVOICE_TOTAL_WITH_TAX_AMOUNT,
+                0
+            )
+        ) AS TOTAL_WORK_ORDER_INVOICE_AMOUNT,
+
+        /* Matched vendor totals */
+        COUNT(
+            DISTINCT IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE,
+                ID.INVOICE_HEADER_ID,
+                NULL
+            )
+        ) AS MATCHED_VENDOR_INVOICE_COUNT,
+
+        SUM(
+            IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE,
+                COALESCE(
+                    ID.INVOICE_TOTAL_WITH_TAX_AMOUNT,
+                    0
+                ),
+                0
+            )
+        ) AS MATCHED_VENDOR_INVOICE_AMOUNT,
+
+        /* New */
+        COUNT(
+            DISTINCT IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE
+                AND ID.LATEST_INVOICE_STATUS = 'new',
+                ID.INVOICE_HEADER_ID,
+                NULL
+            )
+        ) AS NEW_INVOICE_COUNT,
+
+        SUM(
+            IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE
+                AND ID.LATEST_INVOICE_STATUS = 'new',
+                COALESCE(ID.INVOICE_TOTAL_WITH_TAX_AMOUNT, 0),
+                0
+            )
+        ) AS NEW_INVOICE_AMOUNT,
+
+        MIN(
+            IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE
+                AND ID.LATEST_INVOICE_STATUS = 'new',
+                ID.INVOICE_DATE,
+                NULL
+            )
+        ) AS NEW_INVOICE_DATE,
+
+        /* Draft */
+        COUNT(
+            DISTINCT IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE
+                AND ID.LATEST_INVOICE_STATUS = 'draft',
+                ID.INVOICE_HEADER_ID,
+                NULL
+            )
+        ) AS DRAFT_INVOICE_COUNT,
+
+        SUM(
+            IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE
+                AND ID.LATEST_INVOICE_STATUS = 'draft',
+                COALESCE(ID.INVOICE_TOTAL_WITH_TAX_AMOUNT, 0),
+                0
+            )
+        ) AS DRAFT_INVOICE_AMOUNT,
+
+        MIN(
+            IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE
+                AND ID.LATEST_INVOICE_STATUS = 'draft',
+                ID.INVOICE_DATE,
+                NULL
+            )
+        ) AS DRAFT_INVOICE_DATE,
+
+        /* Pending approval */
+        COUNT(
+            DISTINCT IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE
+                AND ID.LATEST_INVOICE_STATUS = 'pending_approval',
+                ID.INVOICE_HEADER_ID,
+                NULL
+            )
+        ) AS PENDING_APPROVAL_INVOICE_COUNT,
+
+        SUM(
+            IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE
+                AND ID.LATEST_INVOICE_STATUS = 'pending_approval',
+                COALESCE(ID.INVOICE_TOTAL_WITH_TAX_AMOUNT, 0),
+                0
+            )
+        ) AS PENDING_APPROVAL_INVOICE_AMOUNT,
+
+        MIN(
+            IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE
+                AND ID.LATEST_INVOICE_STATUS = 'pending_approval',
+                ID.INVOICE_DATE,
+                NULL
+            )
+        ) AS PENDING_APPROVAL_INVOICE_DATE,
+
+        /* Approved */
+        COUNT(
+            DISTINCT IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE
+                AND ID.LATEST_INVOICE_STATUS = 'approved',
+                ID.INVOICE_HEADER_ID,
+                NULL
+            )
+        ) AS APPROVED_INVOICE_COUNT,
+
+        SUM(
+            IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE
+                AND ID.LATEST_INVOICE_STATUS = 'approved',
+                COALESCE(ID.INVOICE_TOTAL_WITH_TAX_AMOUNT, 0),
+                0
+            )
+        ) AS APPROVED_INVOICE_AMOUNT,
+
+        MIN(
+            IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE
+                AND ID.LATEST_INVOICE_STATUS = 'approved',
+                ID.INVOICE_DATE,
+                NULL
+            )
+        ) AS APPROVED_INVOICE_DATE,
+
+        /* Disputed */
+        COUNT(
+            DISTINCT IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE
+                AND ID.LATEST_INVOICE_STATUS = 'disputed',
+                ID.INVOICE_HEADER_ID,
+                NULL
+            )
+        ) AS DISPUTED_INVOICE_COUNT,
+
+        SUM(
+            IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE
+                AND ID.LATEST_INVOICE_STATUS = 'disputed',
+                COALESCE(ID.INVOICE_TOTAL_WITH_TAX_AMOUNT, 0),
+                0
+            )
+        ) AS DISPUTED_INVOICE_AMOUNT,
+
+        MIN(
+            IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE
+                AND ID.LATEST_INVOICE_STATUS = 'disputed',
+                ID.INVOICE_DATE,
+                NULL
+            )
+        ) AS DISPUTED_INVOICE_DATE,
+
+        /* Locked */
+        COUNT(
+            DISTINCT IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE
+                AND ID.LATEST_INVOICE_STATUS = 'locked',
+                ID.INVOICE_HEADER_ID,
+                NULL
+            )
+        ) AS LOCKED_INVOICE_COUNT,
+
+        SUM(
+            IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE
+                AND ID.LATEST_INVOICE_STATUS = 'locked',
+                COALESCE(ID.INVOICE_TOTAL_WITH_TAX_AMOUNT, 0),
+                0
+            )
+        ) AS LOCKED_INVOICE_AMOUNT,
+
+        MIN(
+            IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE
+                AND ID.LATEST_INVOICE_STATUS = 'locked',
+                ID.INVOICE_DATE,
+                NULL
+            )
+        ) AS LOCKED_INVOICE_DATE,
+
+        /* Unlocked */
+        COUNT(
+            DISTINCT IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE
+                AND ID.LATEST_INVOICE_STATUS = 'unlocked',
+                ID.INVOICE_HEADER_ID,
+                NULL
+            )
+        ) AS UNLOCKED_INVOICE_COUNT,
+
+        SUM(
+            IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE
+                AND ID.LATEST_INVOICE_STATUS = 'unlocked',
+                COALESCE(ID.INVOICE_TOTAL_WITH_TAX_AMOUNT, 0),
+                0
+            )
+        ) AS UNLOCKED_INVOICE_AMOUNT,
+
+        MIN(
+            IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE
+                AND ID.LATEST_INVOICE_STATUS = 'unlocked',
+                ID.INVOICE_DATE,
+                NULL
+            )
+        ) AS UNLOCKED_INVOICE_DATE,
+
+        /* Processing */
+        COUNT(
+            DISTINCT IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE
+                AND ID.LATEST_INVOICE_STATUS = 'processing',
+                ID.INVOICE_HEADER_ID,
+                NULL
+            )
+        ) AS PROCESSING_INVOICE_COUNT,
+
+        SUM(
+            IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE
+                AND ID.LATEST_INVOICE_STATUS = 'processing',
+                COALESCE(ID.INVOICE_TOTAL_WITH_TAX_AMOUNT, 0),
+                0
+            )
+        ) AS PROCESSING_INVOICE_AMOUNT,
+
+        MIN(
+            IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE
+                AND ID.LATEST_INVOICE_STATUS = 'processing',
+                ID.INVOICE_DATE,
+                NULL
+            )
+        ) AS PROCESSING_INVOICE_DATE,
+
+        /* Rejected */
+        COUNT(
+            DISTINCT IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE
+                AND ID.LATEST_INVOICE_STATUS = 'rejected',
+                ID.INVOICE_HEADER_ID,
+                NULL
+            )
+        ) AS REJECTED_INVOICE_COUNT,
+
+        SUM(
+            IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE
+                AND ID.LATEST_INVOICE_STATUS = 'rejected',
+                COALESCE(ID.INVOICE_TOTAL_WITH_TAX_AMOUNT, 0),
+                0
+            )
+        ) AS REJECTED_INVOICE_AMOUNT,
+
+        MIN(
+            IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE
+                AND ID.LATEST_INVOICE_STATUS = 'rejected',
+                ID.INVOICE_DATE,
+                NULL
+            )
+        ) AS REJECTED_INVOICE_DATE,
+
+        /* Other matched-vendor status */
+        COUNT(
+            DISTINCT IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE
+                AND (
+                    ID.LATEST_INVOICE_STATUS IS NULL
+                    OR ID.LATEST_INVOICE_STATUS NOT IN (
+                        'new',
+                        'draft',
+                        'pending_approval',
+                        'approved',
+                        'disputed',
+                        'locked',
+                        'unlocked',
+                        'processing',
+                        'rejected'
+                    )
+                ),
+                ID.INVOICE_HEADER_ID,
+                NULL
+            )
+        ) AS OTHER_STATUS_INVOICE_COUNT,
+
+        SUM(
+            IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE
+                AND (
+                    ID.LATEST_INVOICE_STATUS IS NULL
+                    OR ID.LATEST_INVOICE_STATUS NOT IN (
+                        'new',
+                        'draft',
+                        'pending_approval',
+                        'approved',
+                        'disputed',
+                        'locked',
+                        'unlocked',
+                        'processing',
+                        'rejected'
+                    )
+                ),
+                COALESCE(ID.INVOICE_TOTAL_WITH_TAX_AMOUNT, 0),
+                0
+            )
+        ) AS OTHER_STATUS_INVOICE_AMOUNT,
+
+        MIN(
+            IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE
+                AND (
+                    ID.LATEST_INVOICE_STATUS IS NULL
+                    OR ID.LATEST_INVOICE_STATUS NOT IN (
+                        'new',
+                        'draft',
+                        'pending_approval',
+                        'approved',
+                        'disputed',
+                        'locked',
+                        'unlocked',
+                        'processing',
+                        'rejected'
+                    )
+                ),
+                ID.INVOICE_DATE,
+                NULL
+            )
+        ) AS OTHER_STATUS_INVOICE_DATE,
+
+        /* Other vendor */
+        COUNT(
+            DISTINCT IF(
+                ID.INVOICE_HEADER_ID IS NOT NULL
+                AND (
+                    ID.NORMALIZED_INVOICE_VENDOR_ID
+                        <> CNK.NORMALIZED_VENDOR_CODE
+                    OR ID.NORMALIZED_INVOICE_VENDOR_ID IS NULL
+                    OR CNK.NORMALIZED_VENDOR_CODE IS NULL
+                ),
+                ID.INVOICE_HEADER_ID,
+                NULL
+            )
+        ) AS OTHER_VENDOR_INVOICE_COUNT,
+
+        SUM(
+            IF(
+                ID.INVOICE_HEADER_ID IS NOT NULL
+                AND (
+                    ID.NORMALIZED_INVOICE_VENDOR_ID
+                        <> CNK.NORMALIZED_VENDOR_CODE
+                    OR ID.NORMALIZED_INVOICE_VENDOR_ID IS NULL
+                    OR CNK.NORMALIZED_VENDOR_CODE IS NULL
+                ),
+                COALESCE(ID.INVOICE_TOTAL_WITH_TAX_AMOUNT, 0),
+                0
+            )
+        ) AS OTHER_VENDOR_INVOICE_AMOUNT,
+
+        /* Vendor details */
+        STRING_AGG(
+            DISTINCT IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE,
+                ID.VENDOR_NAME,
+                NULL
+            ),
+            ', '
+        ) AS MATCHED_VENDOR_NAMES,
+
+        STRING_AGG(
+            DISTINCT IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE,
+                ID.VENDOR_ID,
+                NULL
+            ),
+            ', '
+        ) AS MATCHED_VENDOR_IDS,
+
+        STRING_AGG(
+            DISTINCT IF(
+                ID.INVOICE_HEADER_ID IS NOT NULL
+                AND (
+                    ID.NORMALIZED_INVOICE_VENDOR_ID
+                        <> CNK.NORMALIZED_VENDOR_CODE
+                    OR ID.NORMALIZED_INVOICE_VENDOR_ID IS NULL
+                    OR CNK.NORMALIZED_VENDOR_CODE IS NULL
+                ),
+                ID.VENDOR_NAME,
+                NULL
+            ),
+            ', '
+        ) AS OTHER_VENDOR_NAMES,
+
+        STRING_AGG(
+            DISTINCT IF(
+                ID.INVOICE_HEADER_ID IS NOT NULL
+                AND (
+                    ID.NORMALIZED_INVOICE_VENDOR_ID
+                        <> CNK.NORMALIZED_VENDOR_CODE
+                    OR ID.NORMALIZED_INVOICE_VENDOR_ID IS NULL
+                    OR CNK.NORMALIZED_VENDOR_CODE IS NULL
+                ),
+                ID.VENDOR_ID,
+                NULL
+            ),
+            ', '
+        ) AS OTHER_VENDOR_IDS,
+
+        MAX(
+            IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE,
+                ID.CHANGE_UPDATED_AT,
+                NULL
+            )
+        ) AS LATEST_MATCHED_INVOICE_STATUS_UPDATED_AT,
+
+        STRING_AGG(
+            DISTINCT IF(
+                ID.NORMALIZED_INVOICE_VENDOR_ID
+                    = CNK.NORMALIZED_VENDOR_CODE
+                AND ID.INVOICE_PAYMENT_DATE IS NULL
+                AND COALESCE(
+                    ID.LATEST_INVOICE_STATUS,
+                    ''
+                ) <> 'rejected',
+                CAST(ID.INVOICE_NUMBER AS STRING),
+                NULL
+            ),
+            ', '
+        ) AS OPEN_MATCHED_INVOICES
+
+    FROM
+        CUST_NEED_KEYS CNK
+
+    LEFT JOIN
+        INVOICE_DETAIL ID
+        ON CNK.NORMALIZED_ORDER_CODE
+            = ID.NORMALIZED_INVOICE_ORDER_CODE
+
+    GROUP BY
+        CNK.NORMALIZED_ORDER_CODE,
+        CNK.NORMALIZED_VENDOR_CODE
+),
+
+FINAL_BASE AS (
+    SELECT
+        CN.* EXCEPT (
+            NORMALIZED_ORDER_CODE,
+            NORMALIZED_VENDOR_CODE
+        ),
+
+        DATE_DIFF(
+            CURRENT_DATE(),
+            DATE(CN.DATE_FIELD_COMPLETE),
+            DAY
+        ) AS DAYS_SINCE_FC,
+
+        IV.LATEST_MATCHED_INVOICE.INVOICE_HEADER_ID
+            AS LATEST_MATCHED_INVOICE_HEADER_ID,
+
+        IV.LATEST_MATCHED_INVOICE.INVOICE_NUMBER
+            AS LATEST_MATCHED_INVOICE_NUMBER,
+
+        CASE
+            WHEN COALESCE(
+                IV.MATCHED_VENDOR_INVOICE_COUNT,
+                0
+            ) = 0
+                THEN '01. No Matched Invoice'
+
+            WHEN COALESCE(IV.NEW_INVOICE_COUNT, 0) > 0
+                THEN '02. New Invoice'
+
+            WHEN COALESCE(IV.DRAFT_INVOICE_COUNT, 0) > 0
+                THEN '03. Draft Invoice'
+
+            WHEN COALESCE(
+                IV.PENDING_APPROVAL_INVOICE_COUNT,
+                0
+            ) > 0
+                THEN '04. Pending Approval'
+
+            WHEN COALESCE(IV.APPROVED_INVOICE_COUNT, 0) > 0
+                THEN '05. Approved Invoice'
+
+            WHEN COALESCE(IV.DISPUTED_INVOICE_COUNT, 0) > 0
+                THEN '06. Disputed Invoice'
+
+            WHEN COALESCE(IV.LOCKED_INVOICE_COUNT, 0) > 0
+                THEN '07. Locked Invoice'
+
+            WHEN COALESCE(IV.UNLOCKED_INVOICE_COUNT, 0) > 0
+                THEN '08. Unlocked Invoice'
+
+            WHEN COALESCE(IV.PROCESSING_INVOICE_COUNT, 0) > 0
+                THEN '09. Processing Invoice'
+
+            WHEN COALESCE(IV.REJECTED_INVOICE_COUNT, 0) > 0
+                THEN '10. Rejected Invoice'
+
+            ELSE
+                '11. Other Invoice Status'
+        END AS INVOICE_STAGE,
+
+        COALESCE(
+            IV.TOTAL_WORK_ORDER_INVOICE_COUNT,
+            0
+        ) AS TOTAL_WORK_ORDER_INVOICE_COUNT,
+
+        COALESCE(
+            IV.TOTAL_WORK_ORDER_INVOICE_AMOUNT,
+            0
+        ) AS TOTAL_WORK_ORDER_INVOICE_AMOUNT,
+
+        COALESCE(
+            IV.MATCHED_VENDOR_INVOICE_COUNT,
+            0
+        ) AS MATCHED_VENDOR_INVOICE_COUNT,
+
+        COALESCE(
+            IV.MATCHED_VENDOR_INVOICE_AMOUNT,
+            0
+        ) AS MATCHED_VENDOR_INVOICE_AMOUNT,
+
+        COALESCE(IV.NEW_INVOICE_COUNT, 0)
+            AS NEW_INVOICE_COUNT,
+
+        COALESCE(IV.NEW_INVOICE_AMOUNT, 0)
+            AS NEW_INVOICE_AMOUNT,
+
+        IV.NEW_INVOICE_DATE,
+
+        COALESCE(IV.DRAFT_INVOICE_COUNT, 0)
+            AS DRAFT_INVOICE_COUNT,
+
+        COALESCE(IV.DRAFT_INVOICE_AMOUNT, 0)
+            AS DRAFT_INVOICE_AMOUNT,
+
+        IV.DRAFT_INVOICE_DATE,
+
+        COALESCE(
+            IV.PENDING_APPROVAL_INVOICE_COUNT,
+            0
+        ) AS PENDING_APPROVAL_INVOICE_COUNT,
+
+        COALESCE(
+            IV.PENDING_APPROVAL_INVOICE_AMOUNT,
+            0
+        ) AS PENDING_APPROVAL_INVOICE_AMOUNT,
+
+        IV.PENDING_APPROVAL_INVOICE_DATE,
+
+        COALESCE(IV.APPROVED_INVOICE_COUNT, 0)
+            AS APPROVED_INVOICE_COUNT,
+
+        COALESCE(IV.APPROVED_INVOICE_AMOUNT, 0)
+            AS APPROVED_INVOICE_AMOUNT,
+
+        IV.APPROVED_INVOICE_DATE,
+
+        COALESCE(IV.DISPUTED_INVOICE_COUNT, 0)
+            AS DISPUTED_INVOICE_COUNT,
+
+        COALESCE(IV.DISPUTED_INVOICE_AMOUNT, 0)
+            AS DISPUTED_INVOICE_AMOUNT,
+
+        IV.DISPUTED_INVOICE_DATE,
+
+        COALESCE(IV.LOCKED_INVOICE_COUNT, 0)
+            AS LOCKED_INVOICE_COUNT,
+
+        COALESCE(IV.LOCKED_INVOICE_AMOUNT, 0)
+            AS LOCKED_INVOICE_AMOUNT,
+
+        IV.LOCKED_INVOICE_DATE,
+
+        COALESCE(IV.UNLOCKED_INVOICE_COUNT, 0)
+            AS UNLOCKED_INVOICE_COUNT,
+
+        COALESCE(IV.UNLOCKED_INVOICE_AMOUNT, 0)
+            AS UNLOCKED_INVOICE_AMOUNT,
+
+        IV.UNLOCKED_INVOICE_DATE,
+
+        COALESCE(IV.PROCESSING_INVOICE_COUNT, 0)
+            AS PROCESSING_INVOICE_COUNT,
+
+        COALESCE(IV.PROCESSING_INVOICE_AMOUNT, 0)
+            AS PROCESSING_INVOICE_AMOUNT,
+
+        IV.PROCESSING_INVOICE_DATE,
+
+        COALESCE(IV.REJECTED_INVOICE_COUNT, 0)
+            AS REJECTED_INVOICE_COUNT,
+
+        COALESCE(IV.REJECTED_INVOICE_AMOUNT, 0)
+            AS REJECTED_INVOICE_AMOUNT,
+
+        IV.REJECTED_INVOICE_DATE,
+
+        COALESCE(IV.OTHER_STATUS_INVOICE_COUNT, 0)
+            AS OTHER_STATUS_INVOICE_COUNT,
+
+        COALESCE(IV.OTHER_STATUS_INVOICE_AMOUNT, 0)
+            AS OTHER_STATUS_INVOICE_AMOUNT,
+
+        IV.OTHER_STATUS_INVOICE_DATE,
+
+        COALESCE(IV.OTHER_VENDOR_INVOICE_COUNT, 0)
+            AS OTHER_VENDOR_INVOICE_COUNT,
+
+        COALESCE(IV.OTHER_VENDOR_INVOICE_AMOUNT, 0)
+            AS OTHER_VENDOR_INVOICE_AMOUNT,
+
+        IV.MATCHED_VENDOR_NAMES,
+        IV.MATCHED_VENDOR_IDS,
+        IV.OTHER_VENDOR_NAMES,
+        IV.OTHER_VENDOR_IDS,
+        IV.LATEST_MATCHED_INVOICE_STATUS_UPDATED_AT,
+        IV.OPEN_MATCHED_INVOICES
+
+    FROM
+        CUST_NEED CN
+
+    LEFT JOIN
+        INVOICE_SUMMARY IV
+        ON CN.NORMALIZED_ORDER_CODE
+            = IV.NORMALIZED_ORDER_CODE
+        AND CN.NORMALIZED_VENDOR_CODE
+            = IV.NORMALIZED_VENDOR_CODE
+),
+
+FINAL_DATA AS (
+    SELECT
+        *,
+
+        CASE
+            WHEN DAYS_SINCE_FC IS NULL
+                THEN NULL
+            WHEN DAYS_SINCE_FC < 0
+                THEN 'Future FC'
+            WHEN DAYS_SINCE_FC <= 30
+                THEN '0-30 Days'
+            WHEN DAYS_SINCE_FC <= 60
+                THEN '31-60 Days'
+            WHEN DAYS_SINCE_FC <= 90
+                THEN '61-90 Days'
+            WHEN DAYS_SINCE_FC <= 120
+                THEN '91-120 Days'
+            WHEN DAYS_SINCE_FC <= 180
+                THEN '121-180 Days'
+            WHEN DAYS_SINCE_FC <= 270
+                THEN '181-270 Days'
+            WHEN DAYS_SINCE_FC <= 364
+                THEN '271-364 Days'
+            ELSE
+                '365+ Days'
+        END AS DAYS_SINCE_FC_BUCKET,
+
+        IF(
+            LATEST_MATCHED_INVOICE_HEADER_ID IS NULL,
+            NULL,
+            CONCAT(
+                'https://centerpoint.coupahost.com/invoices/',
+                CAST(
+                    LATEST_MATCHED_INVOICE_HEADER_ID
+                    AS STRING
+                )
+            )
+        ) AS URL_COUPA
+
+    FROM
+        FINAL_BASE
+)
+
+SELECT
+    *
+
+FROM
+    FINAL_DATA
+
+ORDER BY
+    ORDER_CODE;
