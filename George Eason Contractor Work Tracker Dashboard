@@ -1,0 +1,25 @@
+POLES DATA
+=========================================================================================================================================================================================================
+=========================================================================================================================================================================================================
+SELECT sc.VENDOR,
+       sc.WEEK_NUMBER,
+       sc.WEEK_ENDING,
+       sc.POLES_LOAD_GROWTH,
+       sc.POLES_SYSTEM_IMPROVEMENTS,
+       sc.POLES_PUBLIC_IMPROVEMENTS,
+       sc.POLES_OTHER_WBS_GROUP,
+       sc.POLES_RESILIENCY,
+       sc.TOTAL_POLES,
+       sc.TOTAL_IGSDS AS IGSD,
+       sc.TOTAL_POLE_TOP_SWITCHES AS PTS,
+FROM `cnp-electric-planning-schedule.11_resil_cap_del_ops_reporting.V_RPT_WEEKLY_ASSET_SCORECARD` sc 
+LEFT JOIN `cnp-electric-planning-schedule.11_resil_cap_del_ops_reporting.V_RPT_WEEKLY_ASSET_INSTALL` inst 
+ON sc.VENDOR = inst.VENDOR AND sc.WEEK_ENDING = inst.WEEK_ENDING
+WHERE sc.WEEK_ENDING >= '2026-01-01'
+AND sc.VENDOR IN ('BRIGHT STAR SOLUTIONS, LLC', 'FRONT LINE POWER CONSTRUCTION LLC' ,'HENKELS  AND  MCCOY INC', 'THE L E MYERS COMPANY','NORTH HOUSTON POLE LINE LP', 'LINEPRO ENERGY INC', 'MP TECHNOLOGIES LLC','POWER GRID UTILITIES LLC','Heavy Construction')
+--AND sc.VENDOR = 'BRIGHT STAR SOLUTIONS LLC'
+--AND sc.WEEK_NUMBER = 46
+GROUP BY sc.VENDOR, sc.WEEK_NUMBER, sc.WEEK_ENDING, sc.POLES_LOAD_GROWTH,sc.POLES_SYSTEM_IMPROVEMENTS,sc.POLES_PUBLIC_IMPROVEMENTS, sc.IGSDS_OTHER_WBS_GROUP, sc.POLES_OTHER_WBS_GROUP, sc.POLES_RESILIENCY, sc.TOTAL_POLES, inst.POLES, sc.TOTAL_IGSDS, inst.IGSDS, sc.TOTAL_POLE_TOP_SWITCHES,  inst.POLE_TOP_SWITCHES 
+ORDER BY sc.WEEK_NUMBER DESC 
+
+---SELECT DISTINCT VENDOR FROM `cnp-electric-planning-schedule.11_resil_cap_del_ops_reporting.V_RPT_WEEKLY_ASSET_SCORECARD` 
