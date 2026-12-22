@@ -23,3 +23,60 @@ GROUP BY sc.VENDOR, sc.WEEK_NUMBER, sc.WEEK_ENDING, sc.POLES_LOAD_GROWTH,sc.POLE
 ORDER BY sc.WEEK_NUMBER DESC 
 
 ---SELECT DISTINCT VENDOR FROM `cnp-electric-planning-schedule.11_resil_cap_del_ops_reporting.V_RPT_WEEKLY_ASSET_SCORECARD` 
+
+===============================================================================================================================================================================================================
+===============================================================================================================================================================================================================
+
+SELECT 
+    VENDOR,
+    WEEK_NUMBER,
+    WEEK_ENDING,
+    POLES_LOAD_GROWTH,
+    POLES_SYSTEM_IMPROVEMENTS,
+    POLES_PUBLIC_IMPROVEMENTS,
+    POLES_OTHER_WBS_GROUP,
+    POLES_RESILIENCY,
+    TOTAL_POLES,
+    TOTAL_IGSDS AS IGSD,
+    TOTAL_POLE_TOP_SWITCHES AS PTS
+
+FROM `cnp-electric-planning-schedule.11_resil_cap_del_ops_reporting.V_RPT_WEEKLY_ASSET_SCORECARD`
+
+WHERE WEEK_ENDING BETWEEN
+    DATE_SUB(
+        DATE_TRUNC(CURRENT_DATE('America/Chicago'), WEEK(SUNDAY)),
+        INTERVAL 52 WEEK
+    )
+    AND DATE_ADD(
+        DATE_TRUNC(CURRENT_DATE('America/Chicago'), WEEK(SUNDAY)),
+        INTERVAL 6 DAY
+    )
+
+AND VENDOR IN (
+    'BRIGHT STAR SOLUTIONS, LLC',
+    'FRONT LINE POWER CONSTRUCTION LLC',
+    'HENKELS AND MCCOY INC',
+    'THE L E MYERS COMPANY',
+    'NORTH HOUSTON POLE LINE LP',
+    'LINEPRO ENERGY INC',
+    'MP TECHNOLOGIES LLC',
+    'POWER GRID UTILITIES LLC',
+    'Heavy Construction'
+)
+
+GROUP BY 
+    VENDOR,
+    WEEK_NUMBER,
+    WEEK_ENDING,
+    POLES_LOAD_GROWTH,
+    POLES_SYSTEM_IMPROVEMENTS,
+    POLES_PUBLIC_IMPROVEMENTS,
+    POLES_OTHER_WBS_GROUP,
+    POLES_RESILIENCY,
+    TOTAL_POLES,
+    TOTAL_IGSDS,
+    TOTAL_POLE_TOP_SWITCHES
+
+ORDER BY 
+    WEEK_NUMBER,
+    WEEK_ENDING DESC;
