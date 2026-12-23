@@ -1,0 +1,57 @@
+WITH OutageEvents AS (
+    SELECT
+        o.eventname AS EventName,
+        o.startdatetime AS StartTime,
+        o.ckt_id AS CircuitID,
+        o.substation AS Substation,
+        o.dev_id AS DeviceID,
+        o.service_ctr AS ServiceCenter,
+        o.trouble_lvl AS TroubleLevel,
+        o.numcuststillout AS CustomersStillOut,
+        o.plannedotgflag AS PlannedOutageFlag,
+        o.erttypeid AS ERTType,
+        o.ertchangereason AS ERTChangeReason,
+        t.publish_time AS MessagePublishTime,
+        t.message_id AS MessageID
+
+    FROM
+        `TECHOPS_ADMS_OEP_PLUS_TABLES.T_OEPPLUS_MESSAGE` AS t,
+        UNNEST(t.outages) AS o
+
+    WHERE
+        t.publish_time >= TIMESTAMP_SUB(
+            CURRENT_TIMESTAMP(),
+            INTERVAL 24 HOUR
+        )
+        AND t.publish_time <= CURRENT_TIMESTAMP()
+),
+
+LatestOutages AS (
+    SELECT
+        *,
+        ROW_NUMBER() OVER (
+            PARTITION BY EventName
+            ORDER BY MessagePublishTime DESC, MessageID DESC
+        ) AS rn
+    FROM OutageEvents
+)
+
+SELECT
+    EventName,
+    StartTime,
+    CircuitID,
+    Substation,
+    DeviceID,
+    ServiceCenter,
+    TroubleLevel,
+    CustomersStillOut,
+    PlannedOutageFlag,
+    ERTType,
+    ERTChangeReason,
+    MessagePublishTime
+
+FROM LatestOutages
+
+WHERE rn = 1
+
+ORDER BY StartTime DESC;
